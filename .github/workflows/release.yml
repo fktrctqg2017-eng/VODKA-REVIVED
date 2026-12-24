@@ -1,0 +1,122 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]*.[0-9]*.[0-9]*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing git tag to build and publish (for example, v0.9.3 or v0.9.3-beta.1)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  windows-release:
+    runs-on: windows-2025
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - name: Validate release tag format
+        id: meta
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          $tag = if ($env:INPUT_TAG) { $env:INPUT_TAG.Trim() } else { $env:REF_NAME.Trim() }
+          if ($tag -cnotmatch '^v(\d+\.\d+\.\d+(?:-(?:beta|rc)\.\d+)?)$') {
+            throw "Release tag '$tag' must be vX.Y.Z, vX.Y.Z-beta.N, or vX.Y.Z-rc.N."
+          }
+          $version = $Matches[1]
+          $prerelease = if ($version -cmatch '-(?:beta|rc)\.\d+$') { 'true' } else { 'false' }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "prerelease=$prerelease" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+          persist-credentials: false
+
+      - name: Verify packaging fixtures offline
+        run: .\scripts\tests\build-release.ps1
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Install pnpm and ensure NSIS is available
+        run: |
+          npm install --global pnpm@11.21.0
+          $nsis = @(
+            (Get-Command makensis.exe -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source),
+            "${env:ProgramFiles(x86)}\NSIS\makensis.exe",
+            "$env:ProgramFiles\NSIS\makensis.exe"
+          ) | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
+          if (-not $nsis) {
+            choco install nsis --no-progress -y
+            if ($LASTEXITCODE -ne 0) { throw "Failed to install NSIS ($LASTEXITCODE)." }
+          }
+
+      - name: Build and package signed-hash Windows release
+        run: .\scripts\build-release.ps1
+
+      - name: Extract release notes and verify SHA256SUMS.txt
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          RELEASE_VER: ${{ steps.meta.outputs.version }}
+        run: |
+          $sumsPath = 'dist\SHA256SUMS.txt'
+          if (-not (Test-Path -LiteralPath $sumsPath -PathType Leaf)) {
+            throw "Missing $sumsPath"
+          }
+          foreach ($asset in @('vodka-win64.zip', 'VODKA-Setup.exe')) {
+            $path = Join-Path 'dist' $asset
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+              throw "Missing release artifact: $path"
+            }
+          }
+          $baseVer = ($env:RELEASE_VER -split '-', 2)[0]
+          $changelog = Get-Content -LiteralPath 'CHANGELOG.md' -Raw
+          $escapedFull = [regex]::Escape($env:RELEASE_VER)
+          $escapedBase = [regex]::Escape($baseVer)
+          $section = [regex]::Match($changelog, "(?ms)^## (?:$escapedFull|$escapedBase)\b[^\r\n]*\r?\n(.*?)(?=^## \d|\z)")
+          $notes = if ($section.Success -and $section.Groups[1].Value.Trim()) {
+            $section.Groups[1].Value.Trim()
+          } else {
+            "VODKA REVIVED $($env:RELEASE_TAG)"
+          }
+          [IO.File]::WriteAllText((Join-Path $env:RUNNER_TEMP 'release-notes.md'), $notes + "`n")
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          IS_PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+        run: |
+          $notesFile = Join-Path $env:RUNNER_TEMP 'release-notes.md'
+          $assets = @('dist\vodka-win64.zip', 'dist\VODKA-Setup.exe', 'dist\SHA256SUMS.txt')
+          $flags = @('--title', "VODKA REVIVED $($env:RELEASE_TAG)", '--notes-file', $notesFile)
+          if ($env:IS_PRERELEASE -eq 'true') {
+            $flags += '--prerelease'
+          } else {
+            $flags += '--latest'
+          }
+          gh release view $env:RELEASE_TAG *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $env:RELEASE_TAG @assets --clobber
+            if ($LASTEXITCODE -ne 0) { throw "Failed to upload assets to existing release ($LASTEXITCODE)." }
+          } else {
+            gh release create $env:RELEASE_TAG @assets @flags
+            if ($LASTEXITCODE -ne 0) { throw "Failed to create GitHub release ($LASTEXITCODE)." }
+          }
